@@ -13,18 +13,40 @@ export const US_UNIVERSE = [
   { underlying: "DIA", yahoo: "DIA", strikeStep: 1, iv: 0.15, weight: 0.6 },
 ];
 
+export const CRYPTO_UNIVERSE = [
+  { underlying: "BTC_USDC", yahoo: "BTC-USD", strikeStep: 500, iv: 0.55, weight: 1.0, qtyStep: 0.01, multiplier: 1 },
+  { underlying: "ETH_USDC", yahoo: "ETH-USD", strikeStep: 25, iv: 0.65, weight: 0.8, qtyStep: 0.1, multiplier: 1 },
+];
+
 export const CONFIG = {
-  version: 1,
-  premiumBudgetFrac: 0.10, // total premium at risk, fraction of equity
+  version: 2,
+  // v2 is deliberately braver than v1: the paid cutoff sits near +6% for the
+  // week, so a 10% premium budget cannot reach it. 20% at risk with a hard
+  // daily loss cap keeps a bad day survivable under gamma = 10 while giving
+  // a good momentum day room to matter.
+  premiumBudgetFrac: 0.20, // US basket premium at risk, fraction of equity
+  cryptoBudgetFrac: 0.08, // Deribit basket premium at risk
   maxOrderFrac: 0.20, // venue cap is 25%; stay inside it
-  signalThreshold: 0.0012, // |momentum| needed to open a name
-  takeProfit: 0.30,
-  stopLoss: -0.20,
-  dailyLossCap: -0.03, // flatten and stop for the day below this
-  usExpiry: "270108", // Fri 8 Jan 2027, after the deadline, no physical expiry risk
+  signalThreshold: 0.0010, // |momentum| needed to open a name
+  takeProfit: 0.45,
+  stopLoss: -0.22,
+  trailingArm: 0.25, // start trailing once a position is up this much
+  trailingGiveback: 0.18, // exit if it gives back this much from the peak
+  dailyLossCap: -0.035, // flatten and stop for the day below this
+  dailyGainLock: 0.04, // lock a strong day: flatten, no re-entry
+  maxBasketsPerDay: 3,
   flattenEtMinutes: 15 * 60 + 50, // 15:50 ET
   openEtMinutes: 9 * 60 + 35, // let the opening print settle
 };
+
+// Short-dated expiry per race day: maximum gamma per premium dollar, always
+// expiring after that day's flatten so nothing is held into physical expiry.
+export const US_EXPIRY_BY_DAY = {
+  "2026-12-30": "261231",
+  "2026-12-31": "270104",
+  "2027-01-04": "270105",
+};
+export const CRYPTO_EXPIRY = "8JAN27";
 
 export function normCdf(x) {
   const t = 1 / (1 + 0.2316419 * Math.abs(x));
@@ -69,10 +91,11 @@ export function yearsToExpiry(nowMs, expiryUtcMs) {
   return Math.max(0.0005, (expiryUtcMs - nowMs) / (365.25 * 24 * 3600 * 1000));
 }
 
-// Plan one basket. Returns orders with estimated premium; the runner sends
-// them as single-leg market orders tagged mf1.<commit8>.<n>.
-export function planBasket({ equity, quotes, nowMs, config = CONFIG }) {
-  const expiryUtcMs = Date.UTC(2027, 0, 8, 21, 0, 0);
+// Plan one US basket. Returns orders with estimated premium; the runner
+// sends them as single-leg market orders tagged mf1.<commit8>.<n>.
+export function planBasket({ equity, quotes, nowMs, day, config = CONFIG }) {
+  const expiry = US_EXPIRY_BY_DAY[day] || "270108";
+  const expiryUtcMs = Date.UTC(2000 + Number(expiry.slice(0, 2)), Number(expiry.slice(2, 4)) - 1, Number(expiry.slice(4, 6)), 21, 0, 0);
   const years = yearsToExpiry(nowMs, expiryUtcMs);
   const signals = [];
   for (const u of US_UNIVERSE) {
@@ -93,7 +116,7 @@ export function planBasket({ equity, quotes, nowMs, config = CONFIG }) {
     const est = Math.max(0.05, bsPrice({ spot: s.spot, strike, years, iv: s.iv, type: s.type }));
     const contracts = Math.max(1, Math.floor(premiumTarget / (est * 100)));
     orders.push({
-      symbol: occSymbol(s.underlying, config.usExpiry, s.type, strike),
+      symbol: occSymbol(s.underlying, expiry, s.type, strike),
       underlying: s.underlying,
       type: s.type,
       strike,
@@ -105,10 +128,57 @@ export function planBasket({ equity, quotes, nowMs, config = CONFIG }) {
   return orders;
 }
 
-export function exitDecision({ unrealizedFrac, config = CONFIG }) {
+export function deribitSymbol(underlying, expiry, type, strike) {
+  return `${underlying}-${expiry}-${Math.round(strike)}-${type === "call" ? "C" : "P"}`;
+}
+
+// Deribit crypto options trade around the clock, so this basket can work the
+// weekend and the hours NYSE is shut. Same momentum rule, wider IV, sizes in
+// coins on the venue's steps.
+export function planCryptoBasket({ equity, quotes, nowMs, config = CONFIG }) {
+  const years = yearsToExpiry(nowMs, Date.UTC(2027, 0, 8, 8, 0, 0));
+  const signals = [];
+  for (const u of CRYPTO_UNIVERSE) {
+    const q = quotes[u.yahoo];
+    if (!q || !q.spot) continue;
+    const m = momentum(q.closes || [], q.prevClose);
+    if (Math.abs(m) < config.signalThreshold) continue;
+    signals.push({ ...u, spot: q.spot, momentum: m, type: m > 0 ? "call" : "put" });
+  }
+  if (!signals.length) return [];
+  const totalWeight = signals.reduce((s, x) => s + x.weight, 0);
+  const budget = equity * config.cryptoBudgetFrac;
+  const orders = [];
+  for (const s of signals) {
+    const premiumTarget = Math.min(budget * (s.weight / totalWeight), equity * config.maxOrderFrac);
+    const strike = roundStrike(s.spot, s.strikeStep);
+    const est = Math.max(1, bsPrice({ spot: s.spot, strike, years, iv: s.iv, type: s.type }));
+    const rawQty = premiumTarget / est;
+    const qty = Math.max(s.qtyStep, Math.floor(rawQty / s.qtyStep) * s.qtyStep);
+    orders.push({
+      symbol: deribitSymbol(s.underlying, CRYPTO_EXPIRY, s.type, strike),
+      underlying: s.underlying,
+      type: s.type,
+      strike,
+      qty: Number(qty.toFixed(4)),
+      estPremium: qty * est,
+      momentum: s.momentum,
+    });
+  }
+  return orders;
+}
+
+export function exitDecision({ unrealizedFrac, peakFrac = 0, config = CONFIG }) {
   if (unrealizedFrac >= config.takeProfit) return "take_profit";
   if (unrealizedFrac <= config.stopLoss) return "stop_loss";
+  if (peakFrac >= config.trailingArm && unrealizedFrac <= peakFrac - config.trailingGiveback) {
+    return "trailing_stop";
+  }
   return null;
+}
+
+export function isCryptoOption(symbol) {
+  return symbol.includes("_USDC-");
 }
 
 export function tagFor(commit8, n) {

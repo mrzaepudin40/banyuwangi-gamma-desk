@@ -1,8 +1,8 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
 import {
-  bsPrice, roundStrike, occSymbol, momentum, planBasket, exitDecision,
-  tagFor, sessionPhase, CONFIG,
+  bsPrice, roundStrike, occSymbol, momentum, planBasket, planCryptoBasket,
+  exitDecision, tagFor, sessionPhase, isCryptoOption, CONFIG,
 } from "../strategy.mjs";
 
 test("bsPrice is positive and rises with spot for a call", () => {
@@ -39,15 +39,16 @@ test("planBasket respects the premium budget and order cap", () => {
     IWM: { spot: 264, prevClose: 267, closes: Array.from({ length: 20 }, (_, i) => 267 - i * 0.2) },
     DIA: { spot: 501, prevClose: 504, closes: Array.from({ length: 20 }, (_, i) => 504 - i * 0.2) },
   };
-  const plan = planBasket({ equity: 100000, quotes, nowMs: Date.UTC(2026, 11, 30, 16, 0) });
+  const plan = planBasket({ equity: 100000, quotes, nowMs: Date.UTC(2026, 11, 30, 16, 0), day: "2026-12-30" });
   assert.ok(plan.length >= 2);
   const total = plan.reduce((s, o) => s + o.estPremium, 0);
   assert.ok(total <= 100000 * CONFIG.premiumBudgetFrac * 1.15, `premium ${total}`);
+  assert.ok(total >= 100000 * 0.12, `v2 budget should be brave, premium ${total}`);
   for (const o of plan) {
     assert.equal(o.type, "put");
     assert.ok(o.qty >= 1);
     assert.ok(o.estPremium <= 100000 * CONFIG.maxOrderFrac * 1.05);
-    assert.match(o.symbol, /^(SPY|QQQ|IWM|DIA)270108P\d{8}$/);
+    assert.match(o.symbol, /^(SPY|QQQ|IWM|DIA)261231P\d{8}$/);
   }
 });
 
@@ -60,10 +61,28 @@ test("flat tape plans nothing", () => {
   assert.equal(plan.length, 0);
 });
 
+test("crypto basket uses Deribit symbols and coin steps", () => {
+  const quotes = {
+    "BTC-USD": { spot: 48700, prevClose: 48000, closes: Array.from({ length: 20 }, (_, i) => 48000 + i * 40) },
+    "ETH-USD": { spot: 1570, prevClose: 1536, closes: Array.from({ length: 20 }, (_, i) => 1540 + i * 2) },
+  };
+  const plan = planCryptoBasket({ equity: 100000, quotes, nowMs: Date.UTC(2026, 11, 30, 16, 0) });
+  assert.equal(plan.length, 2);
+  for (const o of plan) {
+    assert.match(o.symbol, /^(BTC|ETH)_USDC-8JAN27-\d+-C$/);
+    assert.ok(isCryptoOption(o.symbol));
+    assert.ok(o.estPremium <= 100000 * CONFIG.maxOrderFrac);
+  }
+  const total = plan.reduce((s, o) => s + o.estPremium, 0);
+  assert.ok(total <= 100000 * CONFIG.cryptoBudgetFrac * 1.1, `crypto premium ${total}`);
+});
+
 test("exit rules", () => {
-  assert.equal(exitDecision({ unrealizedFrac: 0.31 }), "take_profit");
-  assert.equal(exitDecision({ unrealizedFrac: -0.21 }), "stop_loss");
+  assert.equal(exitDecision({ unrealizedFrac: 0.46 }), "take_profit");
+  assert.equal(exitDecision({ unrealizedFrac: -0.23 }), "stop_loss");
   assert.equal(exitDecision({ unrealizedFrac: 0.05 }), null);
+  assert.equal(exitDecision({ unrealizedFrac: 0.10, peakFrac: 0.30 }), "trailing_stop");
+  assert.equal(exitDecision({ unrealizedFrac: 0.20, peakFrac: 0.30 }), null);
 });
 
 test("order tag format", () => {
