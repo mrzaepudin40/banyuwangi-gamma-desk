@@ -1,0 +1,1 @@
+{"description":"Defined-risk momentum options bot for the predicted.gg paper race","license":"MIT","name":"banyuwangi-gamma-desk","private":true,"scripts":{"test":"node --test tests/strategy.test.mjs","tick":"node bot.mjs"},"type":"module","version":"1.0.0"}
